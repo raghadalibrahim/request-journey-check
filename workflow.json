@@ -1,0 +1,129 @@
+{
+  "name": "Client File Readiness Check",
+  "nodes": [
+    {
+      "parameters": {
+        "formTitle": "Client File Readiness Check",
+        "formDescription": "Upload one file per item, up to 4 MiB each. Submit to see which files meet the project requirements.",
+        "formFields": {
+          "values": [
+            {
+              "fieldName": "project",
+              "fieldLabel": "Project name",
+              "fieldType": "text",
+              "requiredField": true
+            },
+            {
+              "fieldName": "logo",
+              "fieldLabel": "Logo (PNG or JPEG)",
+              "fieldType": "file",
+              "acceptFileTypes": ".png,.jpg,.jpeg",
+              "multipleFiles": false
+            },
+            {
+              "fieldName": "cover",
+              "fieldLabel": "Cover image (PNG or JPEG)",
+              "fieldType": "file",
+              "acceptFileTypes": ".png,.jpg,.jpeg",
+              "multipleFiles": false
+            },
+            {
+              "fieldName": "brief",
+              "fieldLabel": "Content brief (PDF)",
+              "fieldType": "file",
+              "acceptFileTypes": ".pdf",
+              "multipleFiles": false
+            }
+          ]
+        },
+        "responseMode": "lastNode",
+        "options": {
+          "appendAttribution": false,
+          "buttonLabel": "Check files"
+        }
+      },
+      "type": "n8n-nodes-base.formTrigger",
+      "typeVersion": 2.4,
+      "position": [
+        0,
+        0
+      ],
+      "id": "e385ade0-b276-4abd-8abb-000000000001",
+      "name": "Client File Intake"
+    },
+    {
+      "parameters": {
+        "jsCode": "const rules = [\n  { key: 'logo', label: 'Logo', required: true, types: ['png','jpg'], maxMiB: 4, minWidth: 800, minHeight: 800 },\n  { key: 'cover', label: 'Cover image', required: true, types: ['png','jpg'], maxMiB: 4, minWidth: 1200, minHeight: 630 },\n  { key: 'brief', label: 'Content brief', required: true, types: ['pdf'], maxMiB: 4 },\n];\n\nconst item = $input.first();\nconst project = String(item.json.project ?? '').trim().slice(0, 160);\nconst files = item.binary ?? {};\nconst readFile = key => this.helpers.getBinaryDataBuffer(0, key);\nconst typeNames = { png: 'PNG', jpg: 'JPEG', pdf: 'PDF' };\nconst statusNames = { pass:'Passed', missing:'Missing', invalid:'Invalid', review:'Review required', optional:'Optional file omitted' };\n\nfunction inspect(bytes) {\n  if (bytes.length >= 8 && bytes.subarray(0,8).equals(Buffer.from('89504e470d0a1a0a','hex'))) {\n    if (bytes.length < 45 || bytes.readUInt32BE(8) !== 13 || bytes.toString('ascii',12,16) !== 'IHDR') return null;\n    let offset = 8;\n    let data = false;\n    while (offset + 12 <= bytes.length) {\n      const size = bytes.readUInt32BE(offset);\n      if (size > bytes.length - offset - 12) return null;\n      const name = bytes.toString('ascii',offset+4,offset+8);\n      offset += size + 12;\n      if (name === 'IDAT' && size > 0) data = true;\n      if (name === 'IEND') {\n        const width = bytes.readUInt32BE(16), height = bytes.readUInt32BE(20);\n        return data && size === 0 && offset === bytes.length && width && height ? { type:'png', width, height } : null;\n      }\n    }\n    return null;\n  }\n  if (bytes.length > 4 && bytes[0] === 255 && bytes[1] === 216 && bytes.readUInt16BE(bytes.length - 2) === 0xffd9) {\n    let offset = 2;\n    let dimensions;\n    while (offset + 4 < bytes.length) {\n      if (bytes[offset++] !== 255) return null;\n      while (bytes[offset] === 255) offset++;\n      const marker = bytes[offset++];\n      if (offset + 2 > bytes.length) return null;\n      const length = bytes.readUInt16BE(offset);\n      if (length < 2 || offset + length > bytes.length - 2) return null;\n      if ([192,193,194,195,197,198,199,201,202,203,205,206,207].includes(marker) && length >= 8) {\n        dimensions = {type:'jpg', width:bytes.readUInt16BE(offset+5), height:bytes.readUInt16BE(offset+3)};\n      }\n      if (marker === 218) return dimensions?.width && dimensions?.height && offset + length < bytes.length - 2 ? dimensions : null;\n      offset += length;\n    }\n    return null;\n  }\n  if (bytes.length >= 16 && /^%PDF-\\d\\.\\d[\\r\\n]/.test(bytes.toString('ascii',0,12)) &&\n      /startxref\\s+\\d+\\s+%%EOF\\s*$/.test(bytes.subarray(-1024).toString('latin1'))) return {type:'pdf'};\n  return null;\n}\n\nconst validSetup = rules.length > 0 && rules.some(rule => rule.required === true) &&\n  new Set(rules.map(rule => rule.key)).size === rules.length &&\n  rules.every(rule => /^[a-z][a-z0-9_]*$/.test(rule.key) && rule.label?.trim() &&\n    Object.hasOwn(item.json,rule.key) && typeof rule.required === 'boolean' &&\n    Array.isArray(rule.types) && rule.types.length && rule.types.every(type => Object.hasOwn(typeNames,type)) &&\n    Number.isFinite(rule.maxMiB) && rule.maxMiB > 0 && rule.maxMiB <= 4 &&\n    [rule.minWidth,rule.minHeight].every(value => value === undefined || Number.isSafeInteger(value) && value > 0) &&\n    (!(rule.minWidth || rule.minHeight) || !rule.types.includes('pdf')));\n\nasync function check(rule) {\n  const result = { label:rule.label, required:rule.required };\n  const keys = Object.keys(files).filter(key => key === rule.key || (key.startsWith(rule.key+'_') && /^\\d+$/.test(key.slice(rule.key.length+1))));\n  const metadata = item.json[rule.key];\n  if (!keys.length) {\n    const uploaded = Array.isArray(metadata) ? metadata.length > 0 : !!(metadata?.filename || metadata?.fileName);\n    if (uploaded) return {...result,status:'review',reason:'Upload details were received but the file is inaccessible. Upload again.'};\n    return {...result,status:rule.required?'missing':'optional',reason:rule.required?'Attach the required file.':'You can proceed without this file.'};\n  }\n  if (keys.length !== 1) return {...result,status:'invalid',reason:'Upload only one file for this item.'};\n  const key = keys[0];\n  result.file = String(files[key].fileName ?? '').slice(0,200);\n  try {\n    const size = Array.isArray(metadata) ? metadata[0]?.size : metadata?.size;\n    const limit = Math.floor(rule.maxMiB * 1048576);\n    if (Number.isFinite(size) && size > limit) return {...result,status:'invalid',reason:'File exceeds '+rule.maxMiB+' MiB.'};\n    const bytes = await readFile(key);\n    if (bytes.length > limit) return {...result,status:'invalid',reason:'File exceeds '+rule.maxMiB+' MiB.'};\n    const found = inspect(bytes);\n    const ext = (result.file.split('.').at(-1) ?? '').toLowerCase().replace(/^jpeg$/,'jpg');\n    if (!found || !rule.types.includes(found.type) || !result.file.includes('.') || ext !== found.type) {\n      return {...result,status:'invalid',reason:'Upload a valid '+rule.types.map(type=>typeNames[type]).join(' or ')+' file with the matching extension.'};\n    }\n    if ((rule.minWidth && found.width < rule.minWidth) || (rule.minHeight && found.height < rule.minHeight)) {\n      return {...result,status:'invalid',reason:'Image size: '+found.width+' × '+found.height+' pixels. Minimum width: '+(rule.minWidth ?? 'unspecified')+', minimum height: '+(rule.minHeight ?? 'unspecified')+' pixels.'};\n    }\n    return {...result,status:'pass',reason:found.width ? typeNames[found.type]+' · '+found.width+' × '+found.height+' pixels' : 'PDF passed basic structural checks.'};\n  } catch {\n    return {...result,status:'review',reason:'Could not read the file. Retry the upload and check the configuration if the problem persists.'};\n  }\n}\n\nconst results = [];\nif (validSetup && project) for (const rule of rules) results.push(await check(rule));\nconst incomplete = results.some(row => row.status === 'missing' || row.status === 'invalid');\nconst review = results.some(row => row.status === 'review');\nconst state = !validSetup ? 'configuration_error' : !project ? 'invalid_submission' : incomplete ? 'blocked' : review ? 'review' : 'ready';\nconst titles = { configuration_error:'Check that the form fields match the file rules.', invalid_submission:'Enter a project name and try again.', blocked:'Fix the flagged files before starting.', review:'Review the files that could not be checked.', ready:'All required files meet the configured specifications.' };\nconst escape = value => String(value ?? '').replace(/[&<>\"']/g, ch => ({'&':'&amp;','<':'&lt;','>':'&gt;','\"':'&quot;',\"'\":'&#39;'}[ch]));\nconst html = '<main lang=\"en\" dir=\"ltr\" style=\"max-width:680px;margin:32px auto;padding:24px;font-family:system-ui;line-height:1.7\"><h1>File readiness report</h1><p><b>'+escape(titles[state])+'</b></p>'+\n  (project ? '<p>Project: '+escape(project)+'</p>' : '')+\n  results.map(row=>'<section style=\"border-block-start:1px solid #ccc;padding:8px 0\"><b>'+escape(row.label)+' — '+statusNames[row.status]+'</b>'+(row.file?'<div>'+escape(row.file)+'</div>':'')+'<div>'+escape(row.reason)+'</div></section>').join('')+\n  '<p>This check covers file type, size and image dimensions. A person still needs to review document contents and design quality.</p></main>';\nreturn [{json:{project,state,results,html}}];"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        280,
+        0
+      ],
+      "id": "e385ade0-b276-4abd-8abb-000000000002",
+      "name": "Check File Requirements"
+    },
+    {
+      "parameters": {
+        "operation": "completion",
+        "respondWith": "showText",
+        "responseText": "={{ $json.html }}"
+      },
+      "type": "n8n-nodes-base.form",
+      "typeVersion": 2.4,
+      "position": [
+        560,
+        0
+      ],
+      "id": "e385ade0-b276-4abd-8abb-000000000003",
+      "name": "Display Readiness Report"
+    },
+    {
+      "parameters": {
+        "width": 730,
+        "height": 240,
+        "content": "## Project setup\n1. Review the agreed file specifications.\n2. Edit rules in Check File Requirements. Match each key to its form field name. Maximum size is 4 MiB per file.\n3. Test with sample files. Enable Basic Auth on Client File Intake before sharing the form.\n4. Review the results, request replacements and store approved files separately."
+      },
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        -20,
+        -295
+      ],
+      "id": "e385ade0-b276-4abd-8abb-000000000004",
+      "name": "Setup Guide"
+    }
+  ],
+  "connections": {
+    "Client File Intake": {
+      "main": [
+        [
+          {
+            "node": "Check File Requirements",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Check File Requirements": {
+      "main": [
+        [
+          {
+            "node": "Display Readiness Report",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1",
+    "saveDataSuccessExecution": "none",
+    "saveDataErrorExecution": "none",
+    "saveManualExecutions": false
+  }
+}
